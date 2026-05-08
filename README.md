@@ -1,6 +1,6 @@
 # AppImgMan
 
-AppImage Manager (or AIM for millennials) is my ~~dumbest~~ simpliest vibe code project yet: a Bash script to update XDG `.desktop` launcher entries for AppImages.
+AppImage Manager (or AIM for millennials) is my ~~dumbest~~ simpliest vibe code project yet: a Bash script to manage XDG `.desktop` launcher entries for AppImages.
 
 ![AppImgMan](imgs/AppImgMan_small.png)
 
