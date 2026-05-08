@@ -1,0 +1,551 @@
+#!/usr/bin/env bash
+#
+# appimgman — manage XDG .desktop launcher entries for AppImages.
+#
+# SYNOPSIS
+#   appimgman [--apps-dir <dir>] --list
+#   appimgman [--apps-dir <dir>] --add <path-to-AppImage>
+#   appimgman [--apps-dir <dir>] --update <name-or-filename> [<new-path>]
+#   appimgman [--apps-dir <dir>] --remove <name-or-filename>
+#   appimgman -h | --help
+#
+# DESCRIPTION
+#   Creates, lists, and removes .desktop launcher files in
+#   $XDG_DATA_HOME/applications (default: ~/.local/share/applications)
+#   that point to AppImage executables. A .desktop entry is treated as
+#   "AppImage-managed" when its Exec= line resolves to a path ending in
+#   .AppImage (case-insensitive); the script will not touch entries that
+#   point at anything else.
+#
+#   --add resolves the AppImage to an absolute path, marks it executable,
+#   then runs an interactive two-step prompt:
+#     1. Name=, defaulting to a best-guess derived from the filename with
+#        version numbers, arch suffixes, and pre-release tags stripped.
+#     2. Categories=, chosen by number from the FreeDesktop main
+#        categories list (AudioVideo, Audio, Video, Development,
+#        Education, Game, Graphics, Network, Office, Science, Settings,
+#        System, Utility); accepts a comma-separated multi-select.
+#   The desktop filename is derived by lowercasing and slugifying the
+#   AppImage's full basename (including version) so different versions
+#   don't collide. --add refuses to overwrite an existing entry.
+#
+#   --update identifies an existing entry by name or filename (same
+#   match rules as --remove) and re-runs the --add wizard with the
+#   entry's current Name= and Categories= offered as defaults. An
+#   optional second argument swaps in a new AppImage path. Edits are
+#   line-aware: only Name=, Exec=, and Categories= can change, and
+#   only when the user actually changes them — every other line in
+#   the file (Icon=, Comment=, MimeType=, custom [Desktop Action ...]
+#   groups, blank lines, …) is preserved verbatim. The desktop
+#   filename itself is never changed.
+#
+#   --remove matches its argument against the desktop filename (with or
+#   without the .desktop suffix) or the Name= field, prompts y/N for
+#   confirmation, and never touches the AppImage binary itself.
+#
+# OPTIONS
+#   --apps-dir <dir>   Override the applications directory. Useful for
+#                      testing against a sandbox or for managing system
+#                      entries under /usr/share/applications.
+#   -h, --help         Print usage and exit 0.
+#
+# EXIT STATUS
+#   0  success
+#   1  runtime error (missing file, no match, ambiguous match, user
+#      declined a --remove confirmation)
+#   2  usage error (bad/missing arguments)
+#
+# EXAMPLES
+#   # List all AppImage launchers
+#   appimgman --list
+#
+#   # Add a freshly downloaded AppImage
+#   appimgman --add ~/Downloads/Cursor-0.42.AppImage
+#
+#   # Re-run the wizard against an existing entry, optionally repointing
+#   # at a newer AppImage on disk
+#   appimgman --update cursor-0-42
+#   appimgman --update cursor-0-42 ~/Downloads/Cursor-0.43.AppImage
+#
+#   # Remove by display Name=
+#   appimgman --remove "Cursor 0.42"
+#
+#   # Test against an isolated directory
+#   appimgman --apps-dir /tmp/sandbox --list
+
+set -euo pipefail
+
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+
+# Print one-line usage forms to stdout.
+usage() {
+    cat <<'EOF'
+appimgman --list
+appimgman --add <path-to-AppImage>
+appimgman --update <name-or-filename> [<new-path>]
+appimgman --remove <name-or-filename>
+EOF
+}
+
+# parse_exec <desktop-file>
+#   Echo the executable path from the file's Exec= line, with surrounding
+#   double quotes stripped and a trailing field code (%u %U %f %F %i %c %k)
+#   removed. Returns 1 if there is no Exec= line.
+parse_exec() {
+    local file=$1 line value
+    # `|| true` because `set -e` would otherwise terminate when grep
+    # finds no match; we'd rather report "no Exec=" via return 1 below.
+    line=$(grep -m1 '^Exec=' "$file" || true)
+    [[ -z $line ]] && return 1
+    value=${line#Exec=}
+    # FreeDesktop Exec field codes (%u %U %f %F %i %c %k) are tooling
+    # placeholders, not part of the path. Strip a single trailing one.
+    value=$(printf '%s' "$value" | sed -E 's/[[:space:]]*%[uUfFick][[:space:]]*$//')
+    # rtrim: ${var##*[![:space:]]} is everything after the last
+    # non-space char (i.e. the trailing whitespace); ${value%...} chops
+    # that off the right end. Pure-bash so we avoid another sed fork.
+    value=${value%"${value##*[![:space:]]}"}
+    if [[ ${value:0:1} == '"' && ${value: -1} == '"' ]]; then
+        value=${value:1:-1}
+    fi
+    printf '%s\n' "$value"
+}
+
+# is_appimage_desktop <desktop-file>
+#   Exit 0 iff the file's Exec= target ends in .AppImage (case-insensitive).
+is_appimage_desktop() {
+    local file=$1 path
+    path=$(parse_exec "$file") || return 1
+    # ${path,,} lowercases the value so the suffix match is
+    # case-insensitive (.AppImage / .APPIMAGE / .appimage all accepted).
+    [[ ${path,,} == *.appimage ]]
+}
+
+# read_field <desktop-file> <field>
+#   Echo the value of the first line matching ^<field>=. Returns 1 if no
+#   such line exists.
+read_field() {
+    local file=$1 field=$2 line
+    line=$(grep -m1 "^${field}=" "$file" || true)
+    [[ -z $line ]] && return 1
+    printf '%s\n' "${line#${field}=}"
+}
+
+# cmd_list
+#   Print a tab-separated table (Name, File, AppImage) of every
+#   AppImage-managed .desktop entry under $APPS_DIR. Writes a hint to
+#   stderr if no entries are found.
+cmd_list() {
+    [[ $# -gt 0 ]] && { usage >&2; exit 2; }
+    shopt -s nullglob
+    local file name path any=0
+    printf 'Name\tFile\tAppImage\n'
+    for file in "$APPS_DIR"/*.desktop; do
+        is_appimage_desktop "$file" || continue
+        name=$(read_field "$file" Name || echo '')
+        path=$(parse_exec "$file")
+        printf '%s\t%s\t%s\n' "$name" "$(basename "$file")" "$path"
+        any=1
+    done
+    if [[ $any -eq 0 ]]; then
+        echo "(no AppImage desktop entries)" >&2
+    fi
+}
+
+# infer_name <basename>
+#   Echo a best-guess display name: strip the .AppImage suffix, then
+#   iteratively strip trailing arch suffixes (x86_64, amd64, aarch64,
+#   arm64, i686, i386), pre-release tags (rc1, beta, alpha2, dev,
+#   preview, pre), and version segments (any tail starting with a
+#   digit). What remains has _ and - replaced with spaces.
+#   Examples:
+#     Foo-1.0.AppImage              → Foo
+#     Foo-1.2.3-x86_64.AppImage     → Foo
+#     Cursor-0.42.7-rc1-x86_64.AppImage → Cursor
+#     Bitwarden_2024.7.0_amd64.AppImage → Bitwarden
+infer_name() {
+    local base=$1 prev=
+    # Glob bracket-class spelling matches `.AppImage` case-insensitively
+    # without enabling globally `shopt -s nocasematch`.
+    base=${base%.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]}
+    # Loop until a pass changes nothing. Real filenames stack tail
+    # tokens in arbitrary order — `Foo-1.2.3-rc1-x86_64`, `Foo-x86_64-1.2`
+    # — and each sed only strips the rightmost recognized one, so we
+    # need to iterate until the string is stable.
+    while [[ $base != "$prev" ]]; do
+        prev=$base
+        base=$(printf '%s' "$base" | sed -E 's/[-_](x86_64|amd64|aarch64|arm64|i[36]86)$//')
+        base=$(printf '%s' "$base" | sed -E 's/[-_.](rc|beta|alpha|dev|preview|pre)[0-9]*$//')
+        # Version segment: starts with a digit, then any version-ish
+        # mix. Anchored at end-of-string so it only eats the tail.
+        base=$(printf '%s' "$base" | sed -E 's/[-_.][0-9][0-9a-zA-Z._-]*$//')
+    done
+    base=${base//_/ }
+    base=${base//-/ }
+    printf '%s\n' "$base"
+}
+
+# Standard FreeDesktop main categories. Order matches what's shown to
+# the user. The default selection is "Utility" (index 13).
+CATEGORIES=(
+    AudioVideo Audio Video Development Education Game Graphics
+    Network Office Science Settings System Utility
+)
+DEFAULT_CATEGORY_INDEX=13
+
+# prompt_name <inferred>
+#   Prompt the user for the display Name=, offering <inferred> as the
+#   default. Echoes the chosen value to stdout; the prompt itself is
+#   written to stderr so callers can use command substitution.
+prompt_name() {
+    local inferred=$1 reply
+    # Prompt goes to stderr so the caller can capture only the answer
+    # via $(prompt_name ...). The user still sees the prompt because
+    # stderr is connected to the terminal.
+    printf 'Name [%s]: ' "$inferred" >&2
+    # `|| reply=''` because `read` returns 1 on EOF; under set -e that
+    # would terminate the script. Empty input is a valid answer here.
+    read -r reply || reply=''
+    [[ -z $reply ]] && reply=$inferred
+    printf '%s\n' "$reply"
+}
+
+# prompt_categories [<current>]
+#   Display the FreeDesktop main category list, prompt for a
+#   comma-separated selection of indices, and echo the resulting
+#   semicolon-separated value (without the trailing ;) to stdout.
+#   If <current> is given (non-empty), it is used as the default —
+#   pressing Enter echoes <current> verbatim, preserving any non-main
+#   categories the user may have added by hand. Otherwise the default
+#   is the standard category at $DEFAULT_CATEGORY_INDEX (Utility).
+#   Invalid input loops.
+prompt_categories() {
+    local current=${1:-}
+    local i n total=${#CATEGORIES[@]} default_label
+    if [[ -n $current ]]; then
+        default_label="keep '$current'"
+    else
+        default_label=${CATEGORIES[DEFAULT_CATEGORY_INDEX - 1]}
+    fi
+    {
+        echo 'Categories (FreeDesktop main categories — comma-separated numbers):'
+        for ((i = 0; i < total; i++)); do
+            printf '  %2d) %s\n' "$((i + 1))" "${CATEGORIES[i]}"
+        done
+    } >&2
+    while :; do
+        printf 'Select [%s]: ' "$default_label" >&2
+        local reply
+        read -r reply || reply=''
+        if [[ -z $reply ]]; then
+            if [[ -n $current ]]; then
+                printf '%s\n' "$current"
+            else
+                printf '%s\n' "${CATEGORIES[DEFAULT_CATEGORY_INDEX - 1]}"
+            fi
+            return 0
+        fi
+        # Split $reply on commas by temporarily setting IFS, relying on
+        # word-splitting in the unquoted assignment. `unset IFS` after
+        # restores the default $' \t\n'. SC2206 is the deliberate
+        # word-split warning we're suppressing.
+        local IFS=,
+        # shellcheck disable=SC2206
+        local picks=( $reply )
+        unset IFS
+        local out=() bad=0 pick
+        for pick in "${picks[@]}"; do
+            pick=${pick// /}
+            if [[ ! $pick =~ ^[0-9]+$ ]] || (( pick < 1 || pick > total )); then
+                echo "  invalid selection: '$pick' (expected 1-$total)" >&2
+                bad=1
+                break
+            fi
+            local cat=${CATEGORIES[pick - 1]}
+            # Dedupe: a user typing "4,4" should produce "Development",
+            # not "Development;Development".
+            local seen=0 existing
+            for existing in "${out[@]}"; do
+                [[ $existing == "$cat" ]] && { seen=1; break; }
+            done
+            (( seen )) || out+=("$cat")
+        done
+        (( bad )) && continue
+        # Join with ';' — ${var:+text-if-set} expands to nothing on the
+        # first iteration (so we don't emit a leading ';') and to the
+        # accumulated value followed by ';' on subsequent iterations.
+        local result=
+        for n in "${out[@]}"; do
+            result="${result:+$result;}$n"
+        done
+        printf '%s\n' "$result"
+        return 0
+    done
+}
+
+# derive_filename <basename>
+#   Echo a slug-form .desktop filename: lowercase, runs of non-alphanumeric
+#   characters collapsed to '-', leading/trailing '-' stripped. Falls back
+#   to "appimage.desktop" if the slug would be empty.
+derive_filename() {
+    local base=$1
+    base=${base%.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]}
+    base=${base,,}
+    base=$(printf '%s' "$base" | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+    [[ -z $base ]] && base=appimage
+    printf '%s.desktop\n' "$base"
+}
+
+# cmd_add <path>
+#   Validate the path is an existing .AppImage file and mark it executable,
+#   then run an interactive two-step prompt — Name= (with a version-
+#   stripped default inferred from the filename), then Categories= (from
+#   the FreeDesktop main category list) — and write a new .desktop entry
+#   pointing at its absolute path. Refuses to overwrite an existing entry.
+cmd_add() {
+    [[ $# -ne 1 ]] && { usage >&2; exit 2; }
+    local input=$1 abs base
+    if [[ ! -f $input ]]; then
+        echo "error: not a regular file: $input" >&2
+        exit 1
+    fi
+    abs=$(readlink -f -- "$input")
+    base=$(basename -- "$abs")
+    if [[ ${base,,} != *.appimage ]]; then
+        echo "error: not an AppImage (must end in .AppImage): $abs" >&2
+        exit 1
+    fi
+    # AppImages saved by browsers usually land without +x; doing this
+    # automatically saves the user a manual chmod step before the
+    # launcher works.
+    if [[ ! -x $abs ]]; then
+        chmod u+x -- "$abs"
+    fi
+
+    local fname target
+    fname=$(derive_filename "$base")
+    target="$APPS_DIR/$fname"
+
+    mkdir -p "$APPS_DIR"
+    if [[ -e $target ]]; then
+        echo "error: $target already exists; run --remove $fname first" >&2
+        exit 1
+    fi
+
+    local inferred display categories
+    inferred=$(infer_name "$base")
+    display=$(prompt_name "$inferred")
+    categories=$(prompt_categories)
+
+    cat > "$target" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$display
+Exec="$abs" %U
+Terminal=false
+Categories=$categories;
+EOF
+    chmod 644 -- "$target"
+    echo "wrote $target"
+}
+
+# cmd_update <name-or-filename> [<new-path>]
+#   Find an AppImage-managed entry by filename or Name= (same matching
+#   as cmd_remove), optionally repoint it at <new-path>, and re-run the
+#   wizard with the entry's current Name= and Categories= as defaults.
+#   Edits are applied line-by-line: only the Name=, Exec=, and
+#   Categories= lines are touched, and only when the value actually
+#   changes. Every other line in the file (Icon=, Comment=, MimeType=,
+#   custom [Desktop Action ...] groups, blank lines, …) passes through
+#   verbatim. The desktop filename is preserved; only the file's
+#   contents change.
+cmd_update() {
+    [[ $# -lt 1 || $# -gt 2 ]] && { usage >&2; exit 2; }
+    local query=$1 new_path=${2:-}
+    shopt -s nullglob
+    local file base name matches=()
+    for file in "$APPS_DIR"/*.desktop; do
+        is_appimage_desktop "$file" || continue
+        base=$(basename -- "$file")
+        name=$(read_field "$file" Name || echo '')
+        if [[ $query == "$base" || $query == "${base%.desktop}" || $query == "$name" ]]; then
+            matches+=("$file")
+        fi
+    done
+
+    if [[ ${#matches[@]} -eq 0 ]]; then
+        echo "error: no matching AppImage desktop file: $query" >&2
+        exit 1
+    fi
+    if [[ ${#matches[@]} -gt 1 ]]; then
+        echo "error: ambiguous; matches multiple entries:" >&2
+        for file in "${matches[@]}"; do
+            echo "  $(basename -- "$file")" >&2
+        done
+        echo "specify the exact filename" >&2
+        exit 1
+    fi
+
+    file=${matches[0]}
+
+    # Validate <new-path> if given. The Exec= line is rewritten only
+    # when a new path was supplied; otherwise it passes through.
+    local abs=
+    if [[ -n $new_path ]]; then
+        if [[ ! -f $new_path ]]; then
+            echo "error: not a regular file: $new_path" >&2
+            exit 1
+        fi
+        abs=$(readlink -f -- "$new_path")
+        local new_base
+        new_base=$(basename -- "$abs")
+        if [[ ${new_base,,} != *.appimage ]]; then
+            echo "error: not an AppImage (must end in .AppImage): $abs" >&2
+            exit 1
+        fi
+        if [[ ! -x $abs ]]; then
+            chmod u+x -- "$abs"
+        fi
+    fi
+
+    local current_name current_cats display categories
+    current_name=$(read_field "$file" Name || echo '')
+    current_cats=$(read_field "$file" Categories || echo '')
+    # Strip the conventional trailing ';' so the value displays cleanly
+    # in the "Select [keep '...']" prompt; we'll re-append it on write.
+    current_cats=${current_cats%;}
+    display=$(prompt_name "$current_name")
+    categories=$(prompt_categories "$current_cats")
+
+    # Build the change-set: only fields the user actually changed (or,
+    # for Exec, fields where a new path was supplied) get rewritten.
+    # Everything else in the file is passed through unmodified.
+    local new_name_line= new_exec_line= new_cats_line=
+    [[ $display != "$current_name" ]] && new_name_line="Name=$display"
+    [[ -n $abs ]] && new_exec_line="Exec=\"$abs\" %U"
+    [[ $categories != "$current_cats" ]] && new_cats_line="Categories=$categories;"
+
+    # Walk the file: replace the first Name=/Exec=/Categories= line we
+    # see when there's a change for it; track which we've seen so any
+    # missing-but-changed key can be appended at the end.
+    local -a out=()
+    local saw_name=0 saw_exec=0 saw_cats=0
+    local line
+    # `|| [[ -n $line ]]` lets us still consume a final line that lacks
+    # a trailing newline.
+    while IFS= read -r line || [[ -n $line ]]; do
+        case $line in
+            Name=*)
+                if [[ -n $new_name_line && $saw_name -eq 0 ]]; then
+                    out+=("$new_name_line")
+                else
+                    out+=("$line")
+                fi
+                saw_name=1
+                ;;
+            Exec=*)
+                if [[ -n $new_exec_line && $saw_exec -eq 0 ]]; then
+                    out+=("$new_exec_line")
+                else
+                    out+=("$line")
+                fi
+                saw_exec=1
+                ;;
+            Categories=*)
+                if [[ -n $new_cats_line && $saw_cats -eq 0 ]]; then
+                    out+=("$new_cats_line")
+                else
+                    out+=("$line")
+                fi
+                saw_cats=1
+                ;;
+            *)
+                out+=("$line")
+                ;;
+        esac
+    done < "$file"
+
+    # If a field was changed but the original file had no such line,
+    # append it. (Categories= is the realistic case — a hand-written
+    # entry might omit it, and the user just picked one.)
+    [[ -n $new_name_line && $saw_name -eq 0 ]] && out+=("$new_name_line")
+    [[ -n $new_exec_line && $saw_exec -eq 0 ]] && out+=("$new_exec_line")
+    [[ -n $new_cats_line && $saw_cats -eq 0 ]] && out+=("$new_cats_line")
+
+    printf '%s\n' "${out[@]}" > "$file"
+    chmod 644 -- "$file"
+    echo "updated $file"
+}
+
+# cmd_remove <name-or-filename>
+#   Match the argument against AppImage-managed entries by filename
+#   (with or without .desktop) or Name=. Errors on zero or multiple
+#   matches. On a single match, prints the entry, prompts y/N, and on
+#   confirm rm's the .desktop file. The AppImage binary is never touched.
+cmd_remove() {
+    [[ $# -ne 1 ]] && { usage >&2; exit 2; }
+    local query=$1
+    shopt -s nullglob
+    local file base name matches=()
+    for file in "$APPS_DIR"/*.desktop; do
+        is_appimage_desktop "$file" || continue
+        base=$(basename -- "$file")
+        name=$(read_field "$file" Name || echo '')
+        if [[ $query == "$base" || $query == "${base%.desktop}" || $query == "$name" ]]; then
+            matches+=("$file")
+        fi
+    done
+
+    if [[ ${#matches[@]} -eq 0 ]]; then
+        echo "error: no matching AppImage desktop file: $query" >&2
+        exit 1
+    fi
+    if [[ ${#matches[@]} -gt 1 ]]; then
+        echo "error: ambiguous; matches multiple entries:" >&2
+        for file in "${matches[@]}"; do
+            echo "  $(basename -- "$file")" >&2
+        done
+        echo "specify the exact filename" >&2
+        exit 1
+    fi
+
+    file=${matches[0]}
+    base=$(basename -- "$file")
+    name=$(read_field "$file" Name || echo '')
+    local exec_path
+    exec_path=$(parse_exec "$file" || echo '')
+    echo "File:     $base"
+    echo "Name:     $name"
+    echo "AppImage: $exec_path"
+    printf 'Delete this entry? [y/N] '
+    local reply
+    read -r reply || reply=''
+    case $reply in
+        y|Y) rm -- "$file"; echo "removed $base" ;;
+        *) echo "aborted"; exit 1 ;;
+    esac
+}
+
+# Top-level argument loop. --apps-dir may appear before any subcommand
+# and consumes the following argument; everything after the chosen
+# subcommand flag is passed through to the matching cmd_* function.
+# The subcommand branches `exit` immediately so the loop only iterates
+# while consuming option flags like --apps-dir.
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --apps-dir)
+            [[ $# -lt 2 ]] && { echo "error: --apps-dir requires a path" >&2; exit 2; }
+            APPS_DIR=$2
+            shift 2
+            ;;
+        --list)    shift; cmd_list "$@"; exit ;;
+        --add)     shift; cmd_add "$@"; exit ;;
+        --update)  shift; cmd_update "$@"; exit ;;
+        --remove)  shift; cmd_remove "$@"; exit ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+# Reachable only when the args were exhausted by --apps-dir without a
+# subcommand following — treat as a help request.
+usage; exit 0
